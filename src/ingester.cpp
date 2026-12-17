@@ -1,40 +1,19 @@
-#include <cstring>
-#include <unistd.h>
-#include <sys/types.h>
-#include <sys/stat.h>
-#include <fcntl.h>
+#include "common.hpp"
+
 #include <csignal>
-#include <cerrno>
 #include <dirent.h>
-#include <string>
+#include <fcntl.h>
 #include <iostream>
+#include <string>
+#include <unistd.h>
+#include <vector>
 
-const int EXIT_SUCCESS_CODE = 0;
-const int EXIT_BAD_ARGS    = 10;
-const int EXIT_IPC_FAIL    = 20;
-const int EXIT_CHILD_DIED  = 30;
-const int EXIT_IO_ERROR    = 40;
-const int EXIT_SIGINT      = 130;
-const int EXIT_SIGTERM     = 143;
-
-const char *FIFO_PATH_DEFAULT = "/tmp/os_proj_fifo";
-
-const unsigned int CHUNK_SIZE   = 1024 * 64;
-const unsigned int EOF_CHUNK_ID = 0xFFFFFFFF;
-
-class ChunkHeader {
-public:
-    unsigned int chunk_id;
-    unsigned int source_file_id;
-    unsigned int byte_count;
-};
-
-static volatile sig_atomic_t g_stop    = 0;
+static volatile sig_atomic_t g_stop = 0;
 static volatile sig_atomic_t g_sigusr1 = 0;
 
-static volatile long g_files_done  = 0;
+static volatile long g_files_done = 0;
 static volatile long g_chunks_sent = 0;
-static volatile long g_bytes_sent  = 0;
+static volatile long g_bytes_sent = 0;
 
 static std::string g_input_dir;
 static std::string g_fifo_path;
@@ -47,12 +26,8 @@ static void sig_handler(int signo) {
     }
 }
 
-static void my_perror(const char *msg) {
-    std::cerr << msg << ": " << strerror(errno) << std::endl;
-}
-
 static void print_stats() {
-    std::cerr << "[PID=" << (int)getpid() << " PPID=" << (int)getppid()
+    std::cerr << "[PID=" << static_cast<int>(getpid()) << " PPID=" << static_cast<int>(getppid())
               << "] SIGUSR1 stats: files=" << g_files_done
               << " chunks=" << g_chunks_sent
               << " bytes=" << g_bytes_sent << std::endl;
@@ -61,20 +36,6 @@ static void print_stats() {
 static void usage(const char *prog) {
     std::cerr << "Usage: " << prog << " -i <input_dir> -f <fifo_path>" << std::endl;
     _exit(EXIT_BAD_ARGS);
-}
-
-static bool write_all(int fd, const void *buffer, size_t bytes) {
-    const char *p = static_cast<const char *>(buffer);
-    size_t written = 0;
-    while (written < bytes) {
-        ssize_t n = write(fd, p + written, bytes - written);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        written += static_cast<size_t>(n);
-    }
-    return true;
 }
 
 static bool send_chunk(int fifo_fd, unsigned int *chunk_id,
@@ -95,7 +56,7 @@ static bool send_chunk(int fifo_fd, unsigned int *chunk_id,
 }
 
 int main(int argc, char *argv[]) {
-    g_fifo_path = FIFO_PATH_DEFAULT;
+    g_fifo_path = FIFO_PATH_PREFIX;
 
     int opt;
     while ((opt = getopt(argc, argv, "i:f:")) != -1) {
@@ -107,12 +68,15 @@ int main(int argc, char *argv[]) {
     }
     if (g_input_dir.empty()) usage(argv[0]);
 
-    std::cout << "[PID=" << (int)getpid() << " PPID=" << (int)getppid()
+    std::cout << "[PID=" << static_cast<int>(getpid()) << " PPID=" << static_cast<int>(getppid())
               << "] Ingester started. input_dir=" << g_input_dir
               << " fifo=" << g_fifo_path << std::endl;
 
+    // Ignore SIGPIPE so downstream failure surfaces cleanly as EPIPE from write()
+    std::signal(SIGPIPE, SIG_IGN);
+
     struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
+    std::memset(&sa, 0, sizeof(sa));
     sa.sa_handler = sig_handler;
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = 0;
@@ -120,12 +84,19 @@ int main(int argc, char *argv[]) {
     sigaction(SIGINT,  &sa, NULL);
     sigaction(SIGUSR1, &sa, NULL);
 
-    std::cout << "[PID=" << (int)getpid() << " PPID=" << (int)getppid()
+    std::cout << "[PID=" << static_cast<int>(getpid()) << " PPID=" << static_cast<int>(getppid())
               << "] Opening FIFO for writing." << std::endl;
-    int fifo_fd = open(g_fifo_path.c_str(), O_WRONLY);
-    if (fifo_fd < 0) {
+    int fifo_fd = -1;
+    while (!g_stop) {
+        fifo_fd = open(g_fifo_path.c_str(), O_WRONLY);
+        if (fifo_fd >= 0) break;
+        if (errno == EINTR) continue;
         my_perror("open fifo");
         _exit(EXIT_IO_ERROR);
+    }
+    if (g_stop) {
+        if (fifo_fd >= 0) close(fifo_fd);
+        _exit(EXIT_SIGTERM);
     }
 
     DIR *dir = opendir(g_input_dir.c_str());
@@ -135,32 +106,29 @@ int main(int argc, char *argv[]) {
         _exit(EXIT_IO_ERROR);
     }
 
-    std::string csv_files[1024];
-    int csv_count = 0;
+    std::vector<std::string> csv_files;
     dirent *ent;
     while ((ent = readdir(dir)) != NULL) {
         std::string name = ent->d_name;
         if (name.size() > 4 && name.substr(name.size() - 4) == ".csv") {
-            if (csv_count < 1024) {
-                csv_files[csv_count++] = g_input_dir + "/" + name;
-            }
+            csv_files.push_back(g_input_dir + "/" + name);
         }
     }
     closedir(dir);
 
-    if (csv_count == 0) {
-        std::cerr << "[PID=" << (int)getpid() << " PPID=" << (int)getppid()
+    if (csv_files.empty()) {
+        std::cerr << "[PID=" << static_cast<int>(getpid()) << " PPID=" << static_cast<int>(getppid())
                   << "] No CSV files found in " << g_input_dir << std::endl;
         close(fifo_fd);
         _exit(EXIT_IO_ERROR);
     }
-    std::cout << "[PID=" << (int)getpid() << " PPID=" << (int)getppid()
-              << "] Found " << csv_count << " CSV file(s) to process." << std::endl;
+    std::cout << "[PID=" << static_cast<int>(getpid()) << " PPID=" << static_cast<int>(getppid())
+              << "] Found " << csv_files.size() << " CSV file(s) to process." << std::endl;
 
     unsigned int chunk_id = 0;
-    char read_buf[4096];
+    char read_buf[16384];
 
-    for (int fi = 0; fi < csv_count && !g_stop; fi++) {
+    for (size_t fi = 0; fi < csv_files.size() && !g_stop; fi++) {
         if (g_sigusr1) {
             print_stats();
             g_sigusr1 = 0;
@@ -168,20 +136,31 @@ int main(int argc, char *argv[]) {
 
         int csv_fd = open(csv_files[fi].c_str(), O_RDONLY);
         if (csv_fd < 0) {
-            std::cerr << "[PID=" << (int)getpid() << " PPID=" << (int)getppid()
+            std::cerr << "[PID=" << static_cast<int>(getpid()) << " PPID=" << static_cast<int>(getppid())
                       << "] Cannot open " << csv_files[fi]
-                      << ": " << strerror(errno) << std::endl;
+                      << ": " << std::strerror(errno) << std::endl;
             continue;
         }
-        std::cout << "[PID=" << (int)getpid() << " PPID=" << (int)getppid()
+        std::cout << "[PID=" << static_cast<int>(getpid()) << " PPID=" << static_cast<int>(getppid())
                   << "] Processing file[" << fi << "]: " << csv_files[fi] << std::endl;
 
         std::string chunk;
+        chunk.reserve(CHUNK_SIZE + sizeof(read_buf));
         ssize_t bytes_read = 0;
         while (!g_stop && (bytes_read = read(csv_fd, read_buf, sizeof(read_buf))) > 0) {
-            for (ssize_t i = 0; i < bytes_read; i++) {
-                chunk += read_buf[i];
-                if (read_buf[i] == '\n' && chunk.size() >= CHUNK_SIZE) {
+            size_t pos = 0;
+            size_t total_read = static_cast<size_t>(bytes_read);
+            while (pos < total_read) {
+                const char *nl = static_cast<const char *>(
+                    std::memchr(read_buf + pos, '\n', total_read - pos));
+                if (!nl) {
+                    chunk.append(read_buf + pos, total_read - pos);
+                    break;
+                }
+                size_t line_len = static_cast<size_t>(nl - (read_buf + pos)) + 1;
+                chunk.append(read_buf + pos, line_len);
+                pos += line_len;
+                if (chunk.size() >= CHUNK_SIZE) {
                     if (!send_chunk(fifo_fd, &chunk_id, static_cast<unsigned int>(fi), chunk)) {
                         my_perror("write chunk");
                         g_stop = 1;
@@ -198,32 +177,34 @@ int main(int argc, char *argv[]) {
         if (bytes_read < 0 && errno != EINTR) {
             my_perror("read csv");
         }
-        if (!send_chunk(fifo_fd, &chunk_id, static_cast<unsigned int>(fi), chunk)) {
+        if (!g_stop && !send_chunk(fifo_fd, &chunk_id, static_cast<unsigned int>(fi), chunk)) {
             my_perror("write final chunk");
             g_stop = 1;
         }
 
         close(csv_fd);
         g_files_done++;
-        std::cout << "[PID=" << (int)getpid() << " PPID=" << (int)getppid()
+        std::cout << "[PID=" << static_cast<int>(getpid()) << " PPID=" << static_cast<int>(getppid())
                   << "] Done with file[" << fi
                   << "]. chunks_so_far=" << g_chunks_sent << std::endl;
     }
 
-    ChunkHeader eof_hdr;
-    eof_hdr.chunk_id = EOF_CHUNK_ID;
-    eof_hdr.source_file_id = 0;
-    eof_hdr.byte_count = 0;
-    if (!write_all(fifo_fd, &eof_hdr, sizeof(eof_hdr))) {
-        my_perror("write EOF chunk");
-    } else {
-        std::cout << "[PID=" << (int)getpid() << " PPID=" << (int)getppid()
-                  << "] EOF chunk written to FIFO." << std::endl;
+    if (!g_stop) {
+        ChunkHeader eof_hdr;
+        eof_hdr.chunk_id = EOF_CHUNK_ID;
+        eof_hdr.source_file_id = 0;
+        eof_hdr.byte_count = 0;
+        if (!write_all(fifo_fd, &eof_hdr, sizeof(eof_hdr))) {
+            my_perror("write EOF chunk");
+        } else {
+            std::cout << "[PID=" << static_cast<int>(getpid()) << " PPID=" << static_cast<int>(getppid())
+                      << "] EOF chunk written to FIFO." << std::endl;
+        }
     }
 
     close(fifo_fd);
 
-    std::cout << "[PID=" << (int)getpid() << " PPID=" << (int)getppid()
+    std::cout << "[PID=" << static_cast<int>(getpid()) << " PPID=" << static_cast<int>(getppid())
               << "] Ingester done. files=" << g_files_done
               << " chunks=" << g_chunks_sent
               << " bytes=" << g_bytes_sent << std::endl;

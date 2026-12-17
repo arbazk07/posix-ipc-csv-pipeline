@@ -1,73 +1,32 @@
-#include <cstring>
+#include "common.hpp"
+
 #include <cstdlib>
-#include <unistd.h>
-#include <sys/types.h>
-#include <sys/stat.h>
-#include <sys/mman.h>
-#include <fcntl.h>
 #include <csignal>
+#include <fcntl.h>
+#include <iostream>
 #include <pthread.h>
 #include <semaphore.h>
-#include <cerrno>
 #include <string>
-#include <iostream>
-
-const int EXIT_SUCCESS_CODE = 0;
-const int EXIT_BAD_ARGS    = 10;
-const int EXIT_IPC_FAIL    = 20;
-const int EXIT_CHILD_DIED  = 30;
-const int EXIT_IO_ERROR    = 40;
-const int EXIT_SIGINT      = 130;
-const int EXIT_SIGTERM     = 143;
-
-const char *FIFO_PATH_DEFAULT = "/tmp/os_proj_fifo";
-const char *SHM_NAME_DEFAULT  = "/os_proj_shm";
-const char *SEM_NAME_DEFAULT  = "/os_proj_ready_sem";
-
-const unsigned int EOF_CHUNK_ID = 0xFFFFFFFF;
-
-class ChunkHeader {
-public:
-    unsigned int chunk_id;
-    unsigned int source_file_id;
-    unsigned int byte_count;
-};
-
-const int MAX_CATEGORIES = 256;
-const int CATEGORY_LEN   = 64;
-
-class SensorEntry {
-public:
-    char   sensor_id[CATEGORY_LEN];
-    double total_reading;
-    long   record_count;
-    long   anomaly_count;
-};
-
-class SharedData {
-public:
-    int    num_categories;
-    long   total_records;
-    SensorEntry categories[MAX_CATEGORIES];
-};
-
-const int MAX_QUEUE_SIZE = 256;
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
 
 struct QueueItem {
-    char   *data;
-    size_t  size;
-    bool    is_poison;
+    char  *data;
+    size_t size;
+    bool   is_poison;
 };
 
 struct BoundedQueue {
-    QueueItem       *items;
-    int              capacity;
-    int              head;
-    int              tail;
-    int              count;
-    pthread_mutex_t  mutex;
-    sem_t            sem_empty;
-    sem_t            sem_full;
+    QueueItem      *items;
+    int             capacity;
+    int             head;
+    int             tail;
+    int             count;
+    pthread_mutex_t mutex;
+    sem_t           sem_empty;
+    sem_t           sem_full;
 };
 
 static BoundedQueue g_queue;
@@ -76,8 +35,9 @@ static SensorEntry g_agg[MAX_CATEGORIES];
 static int         g_agg_count = 0;
 static long        g_total_records = 0;
 static pthread_mutex_t g_agg_mutex;
+static pthread_mutex_t g_log_mutex;
 
-static volatile sig_atomic_t g_stop    = 0;
+static volatile sig_atomic_t g_stop = 0;
 static volatile sig_atomic_t g_sigusr1 = 0;
 static std::string g_fifo_path;
 static std::string g_shm_name;
@@ -86,43 +46,49 @@ static int g_num_threads = 4;
 static int g_queue_size = 16;
 static int g_reader_status = EXIT_SUCCESS_CODE;
 
-static int my_atoi(const char *s) {
-    int res = 0;
-    while (*s >= '0' && *s <= '9') {
-        res = res * 10 + (*s - '0');
-        s++;
+static void log_line(const std::string &msg) {
+    pthread_mutex_lock(&g_log_mutex);
+    std::cout << "[PID=" << static_cast<int>(getpid())
+              << " PPID=" << static_cast<int>(getppid()) << "] "
+              << msg << std::endl;
+    pthread_mutex_unlock(&g_log_mutex);
+}
+
+static bool sem_wait_interruptible(sem_t *sem, bool respect_stop) {
+    while (sem_wait(sem) < 0) {
+        if (errno == EINTR) {
+            if (respect_stop && g_stop) return false;
+            continue;
+        }
+        return false;
     }
-    return res;
+    return true;
 }
 
-static void my_perror(const char *msg) {
-    std::cerr << msg << ": " << strerror(errno) << std::endl;
-}
-
-static void sem_wait_retry(sem_t *sem) {
-    while (sem_wait(sem) < 0 && errno == EINTR) {
+static bool queue_push(BoundedQueue *q, QueueItem item, bool respect_stop) {
+    if (!sem_wait_interruptible(&q->sem_empty, respect_stop)) {
+        return false;
     }
-}
-
-static void queue_push(BoundedQueue *q, QueueItem item) {
-    sem_wait_retry(&q->sem_empty);
     pthread_mutex_lock(&q->mutex);
     q->items[q->tail] = item;
     q->tail = (q->tail + 1) % q->capacity;
     q->count++;
     pthread_mutex_unlock(&q->mutex);
     sem_post(&q->sem_full);
+    return true;
 }
 
-static QueueItem queue_pop(BoundedQueue *q) {
-    sem_wait_retry(&q->sem_full);
+static bool queue_pop(BoundedQueue *q, QueueItem *out) {
+    if (!sem_wait_interruptible(&q->sem_full, true)) {
+        return false;
+    }
     pthread_mutex_lock(&q->mutex);
-    QueueItem item = q->items[q->head];
+    *out = q->items[q->head];
     q->head = (q->head + 1) % q->capacity;
     q->count--;
     pthread_mutex_unlock(&q->mutex);
     sem_post(&q->sem_empty);
-    return item;
+    return true;
 }
 
 static bool is_space_char(char c) {
@@ -131,7 +97,7 @@ static bool is_space_char(char c) {
 
 static char *trim_token(char *s) {
     while (*s && is_space_char(*s)) s++;
-    char *end = s + strlen(s);
+    char *end = s + std::strlen(s);
     while (end > s && is_space_char(*(end - 1))) {
         end--;
         *end = '\0';
@@ -143,7 +109,7 @@ static bool parse_double_token(const char *s, double *out) {
     if (!s || *s == '\0') return false;
     errno = 0;
     char *end = NULL;
-    double value = strtod(s, &end);
+    double value = std::strtod(s, &end);
     if (end == s) return false;
     while (*end && is_space_char(*end)) end++;
     if (*end != '\0') return false;
@@ -154,13 +120,12 @@ static bool parse_double_token(const char *s, double *out) {
 
 static SensorEntry *get_or_create_sensor(const char *sid) {
     for (int i = 0; i < g_agg_count; i++) {
-        if (strcmp(g_agg[i].sensor_id, sid) == 0)
-            return &g_agg[i];
+        if (std::strcmp(g_agg[i].sensor_id, sid) == 0) return &g_agg[i];
     }
     if (g_agg_count >= MAX_CATEGORIES) return NULL;
     SensorEntry *e = &g_agg[g_agg_count++];
-    memset(e, 0, sizeof(*e));
-    strncpy(e->sensor_id, sid, CATEGORY_LEN - 1);
+    std::memset(e, 0, sizeof(*e));
+    std::strncpy(e->sensor_id, sid, CATEGORY_LEN - 1);
     e->sensor_id[CATEGORY_LEN - 1] = '\0';
     return e;
 }
@@ -193,7 +158,7 @@ static void process_csv_line(char *line) {
     }
 
     if (field_count < 2) return;
-    if (strcmp(fields[0], "sensor_id") == 0 || strcmp(fields[0], "SensorID") == 0) return;
+    if (std::strcmp(fields[0], "sensor_id") == 0 || std::strcmp(fields[0], "SensorID") == 0) return;
 
     double dummy = 0.0;
     int first_reading_col = 1;
@@ -223,8 +188,7 @@ static void process_csv_line(char *line) {
 
 static void process_chunk(const char *data, size_t size) {
     char *buf = new char[size + 1];
-    if (!buf) return;
-    memcpy(buf, data, size);
+    std::memcpy(buf, data, size);
     buf[size] = '\0';
 
     char *saveptr_line = NULL;
@@ -244,23 +208,25 @@ static void print_stats_if_requested() {
     long records = g_total_records;
     pthread_mutex_unlock(&g_agg_mutex);
 
-    std::cerr << "[PID=" << (int)getpid() << " PPID=" << (int)getppid()
+    pthread_mutex_lock(&g_log_mutex);
+    std::cerr << "[PID=" << static_cast<int>(getpid()) << " PPID=" << static_cast<int>(getppid())
               << "] SIGUSR1: sensors=" << sensors
               << " records=" << records << std::endl;
+    pthread_mutex_unlock(&g_log_mutex);
     g_sigusr1 = 0;
 }
 
 static void *worker_thread(void *arg) {
     (void)arg;
-    std::cout << "[PID=" << (int)getpid() << " PPID=" << (int)getppid()
-              << "] Worker thread started (tid="
-              << (unsigned long)pthread_self() << ")" << std::endl;
+    log_line("Worker thread started.");
 
-    while (true) {
-        QueueItem item = queue_pop(&g_queue);
+    while (!g_stop) {
+        QueueItem item;
+        if (!queue_pop(&g_queue, &item)) {
+            break;
+        }
         if (item.is_poison) {
-            std::cout << "[PID=" << (int)getpid() << " PPID=" << (int)getppid()
-                      << "] Worker thread got poison pill, exiting." << std::endl;
+            log_line("Worker thread got poison pill, exiting.");
             break;
         }
         process_chunk(item.data, item.size);
@@ -295,23 +261,32 @@ static void send_poison_pills() {
         poison.data = NULL;
         poison.size = 0;
         poison.is_poison = true;
-        queue_push(&g_queue, poison);
+        if (!queue_push(&g_queue, poison, false)) {
+            break;
+        }
     }
 }
 
 static void *reader_thread(void *arg) {
     (void)arg;
 
-    int fifo_fd = open(g_fifo_path.c_str(), O_RDONLY);
-    if (fifo_fd < 0) {
+    int fifo_fd = -1;
+    while (!g_stop) {
+        fifo_fd = open(g_fifo_path.c_str(), O_RDONLY);
+        if (fifo_fd >= 0) break;
+        if (errno == EINTR) continue;
         my_perror("open fifo read");
         g_reader_status = EXIT_IO_ERROR;
         send_poison_pills();
         pthread_exit(NULL);
     }
+    if (g_stop) {
+        if (fifo_fd >= 0) close(fifo_fd);
+        send_poison_pills();
+        pthread_exit(NULL);
+    }
 
-    std::cout << "[PID=" << (int)getpid() << " PPID=" << (int)getppid()
-              << "] Dedicated FIFO reader thread opened fd=" << fifo_fd << std::endl;
+    log_line("Dedicated FIFO reader thread opened fd=" + std::to_string(fifo_fd));
 
     while (!g_stop) {
         print_stats_if_requested();
@@ -327,19 +302,18 @@ static void *reader_thread(void *arg) {
         }
 
         if (hdr.chunk_id == EOF_CHUNK_ID) {
-            std::cout << "[PID=" << (int)getpid() << " PPID=" << (int)getppid()
-                      << "] Received EOF chunk from ingester." << std::endl;
+            log_line("Received EOF chunk from ingester.");
             break;
         }
 
-        char *payload = new char[static_cast<size_t>(hdr.byte_count) + 1];
-        if (!payload) {
-            std::cerr << "[PID=" << (int)getpid() << " PPID=" << (int)getppid()
-                      << "] Out of memory while reading chunk." << std::endl;
+        if (hdr.byte_count == 0 || hdr.byte_count > MAX_CHUNK_BYTES) {
+            log_line("Invalid chunk byte_count=" + std::to_string(hdr.byte_count) +
+                     " (max=" + std::to_string(MAX_CHUNK_BYTES) + ")");
             g_reader_status = EXIT_IO_ERROR;
             break;
         }
 
+        char *payload = new char[static_cast<size_t>(hdr.byte_count) + 1];
         if (!read_exact(fifo_fd, payload, hdr.byte_count, &eof)) {
             delete[] payload;
             if (!g_stop) {
@@ -354,20 +328,24 @@ static void *reader_thread(void *arg) {
         item.data = payload;
         item.size = hdr.byte_count;
         item.is_poison = false;
-        queue_push(&g_queue, item);
+        if (!queue_push(&g_queue, item, true)) {
+            delete[] payload;
+            break;
+        }
     }
 
     close(fifo_fd);
-    std::cout << "[PID=" << (int)getpid() << " PPID=" << (int)getppid()
-              << "] Reader thread done. Sending poison pills to "
-              << g_num_threads << " workers." << std::endl;
+    log_line("Reader thread done. Sending poison pills to " + std::to_string(g_num_threads) + " workers.");
     send_poison_pills();
     pthread_exit(NULL);
 }
 
 static void sig_handler(int signo) {
-    if (signo == SIGTERM || signo == SIGINT) g_stop = 1;
-    else if (signo == SIGUSR1) g_sigusr1 = 1;
+    if (signo == SIGTERM || signo == SIGINT) {
+        g_stop = 1;
+    } else if (signo == SIGUSR1) {
+        g_sigusr1 = 1;
+    }
 }
 
 static void usage(const char *prog) {
@@ -378,9 +356,9 @@ static void usage(const char *prog) {
 }
 
 int main(int argc, char *argv[]) {
-    g_fifo_path = FIFO_PATH_DEFAULT;
-    g_shm_name = SHM_NAME_DEFAULT;
-    g_sem_name = SEM_NAME_DEFAULT;
+    g_fifo_path = FIFO_PATH_PREFIX;
+    g_shm_name = SHM_NAME_PREFIX;
+    g_sem_name = SEM_NAME_PREFIX;
 
     int opt;
     while ((opt = getopt(argc, argv, "f:m:S:n:q:")) != -1) {
@@ -388,8 +366,8 @@ int main(int argc, char *argv[]) {
             case 'f': g_fifo_path = optarg; break;
             case 'm': g_shm_name = optarg; break;
             case 'S': g_sem_name = optarg; break;
-            case 'n': g_num_threads = my_atoi(optarg); break;
-            case 'q': g_queue_size = my_atoi(optarg); break;
+            case 'n': g_num_threads = parse_positive_int(optarg); break;
+            case 'q': g_queue_size = parse_positive_int(optarg); break;
             default:  usage(argv[0]);
         }
     }
@@ -399,15 +377,14 @@ int main(int argc, char *argv[]) {
         usage(argv[0]);
     }
 
-    std::cout << "[PID=" << (int)getpid() << " PPID=" << (int)getppid()
-              << "] Processor started. fifo=" << g_fifo_path
-              << " shm=" << g_shm_name
-              << " sem=" << g_sem_name
-              << " threads=" << g_num_threads
-              << " queue=" << g_queue_size << std::endl;
+    pthread_mutex_init(&g_log_mutex, NULL);
+    log_line("Processor started. fifo=" + g_fifo_path +
+             " shm=" + g_shm_name + " sem=" + g_sem_name +
+             " threads=" + std::to_string(g_num_threads) +
+             " queue=" + std::to_string(g_queue_size));
 
     struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
+    std::memset(&sa, 0, sizeof(sa));
     sa.sa_handler = sig_handler;
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = 0;
@@ -437,8 +414,7 @@ int main(int argc, char *argv[]) {
             my_perror("pthread_create worker");
             _exit(EXIT_IPC_FAIL);
         }
-        std::cout << "[PID=" << (int)getpid() << " PPID=" << (int)getppid()
-                  << "] Spawned worker thread[" << i << "]" << std::endl;
+        log_line("Spawned worker thread[" + std::to_string(i) + "]");
     }
 
     pthread_t reader;
@@ -451,64 +427,78 @@ int main(int argc, char *argv[]) {
     pthread_join(reader, NULL);
     for (int i = 0; i < g_num_threads; i++) {
         pthread_join(workers[i], NULL);
-        std::cout << "[PID=" << (int)getpid() << " PPID=" << (int)getppid()
-                  << "] Joined worker thread[" << i << "]" << std::endl;
+        log_line("Joined worker thread[" + std::to_string(i) + "]");
     }
 
-    std::cout << "[PID=" << (int)getpid() << " PPID=" << (int)getppid()
-              << "] All workers joined. Aggregation complete: categories="
-              << g_agg_count << " records=" << g_total_records << std::endl;
-
-    if (g_stop) _exit(EXIT_SIGTERM);
-    if (g_reader_status != EXIT_SUCCESS_CODE) _exit(g_reader_status);
-
-    int shm_fd = shm_open(g_shm_name.c_str(), O_RDWR, 0666);
-    if (shm_fd < 0) {
-        my_perror("shm_open in processor");
-        _exit(EXIT_IPC_FAIL);
+    // Drain any leftover queued payloads on abnormal shutdown to avoid leaks
+    while (g_queue.count > 0) {
+        QueueItem leftover = g_queue.items[g_queue.head];
+        g_queue.head = (g_queue.head + 1) % g_queue.capacity;
+        g_queue.count--;
+        if (!leftover.is_poison && leftover.data) {
+            delete[] leftover.data;
+        }
     }
 
-    SharedData *shm = static_cast<SharedData *>(mmap(NULL, sizeof(SharedData),
-                                                     PROT_READ | PROT_WRITE,
-                                                     MAP_SHARED, shm_fd, 0));
-    if (shm == MAP_FAILED) {
-        my_perror("mmap in processor");
-        close(shm_fd);
-        _exit(EXIT_IPC_FAIL);
+    log_line("All workers joined. Aggregation complete: categories=" +
+             std::to_string(g_agg_count) + " records=" + std::to_string(g_total_records));
+
+    int exit_code = EXIT_SUCCESS_CODE;
+    if (g_stop) {
+        exit_code = EXIT_SIGTERM;
+    } else if (g_reader_status != EXIT_SUCCESS_CODE) {
+        exit_code = g_reader_status;
+    } else {
+        int shm_fd = shm_open(g_shm_name.c_str(), O_RDWR, 0666);
+        if (shm_fd < 0) {
+            my_perror("shm_open in processor");
+            exit_code = EXIT_IPC_FAIL;
+        } else {
+            SharedData *shm = static_cast<SharedData *>(mmap(NULL, sizeof(SharedData),
+                                                             PROT_READ | PROT_WRITE,
+                                                             MAP_SHARED, shm_fd, 0));
+            if (shm == MAP_FAILED) {
+                my_perror("mmap in processor");
+                close(shm_fd);
+                exit_code = EXIT_IPC_FAIL;
+            } else {
+                sem_t *ready_sem = sem_open(g_sem_name.c_str(), 0);
+                if (ready_sem == SEM_FAILED) {
+                    my_perror("sem_open in processor");
+                    munmap(shm, sizeof(SharedData));
+                    close(shm_fd);
+                    exit_code = EXIT_IPC_FAIL;
+                } else {
+                    pthread_mutex_lock(&g_agg_mutex);
+                    int safe_count = g_agg_count;
+                    if (safe_count < 0) safe_count = 0;
+                    if (safe_count > MAX_CATEGORIES) safe_count = MAX_CATEGORIES;
+                    shm->num_categories = safe_count;
+                    shm->total_records = g_total_records;
+                    if (safe_count > 0) {
+                        std::memcpy(shm->categories, g_agg,
+                                    sizeof(SensorEntry) * static_cast<size_t>(safe_count));
+                    }
+                    pthread_mutex_unlock(&g_agg_mutex);
+
+                    log_line("Results written to POSIX shared memory. Posting named semaphore...");
+                    sem_post(ready_sem);
+                    sem_close(ready_sem);
+                    munmap(shm, sizeof(SharedData));
+                    close(shm_fd);
+                }
+            }
+        }
     }
-
-    sem_t *ready_sem = sem_open(g_sem_name.c_str(), 0);
-    if (ready_sem == SEM_FAILED) {
-        my_perror("sem_open in processor");
-        munmap(shm, sizeof(SharedData));
-        close(shm_fd);
-        _exit(EXIT_IPC_FAIL);
-    }
-
-    pthread_mutex_lock(&g_agg_mutex);
-    shm->num_categories = g_agg_count;
-    shm->total_records  = g_total_records;
-    memcpy(shm->categories, g_agg, sizeof(SensorEntry) * static_cast<size_t>(g_agg_count));
-    pthread_mutex_unlock(&g_agg_mutex);
-
-    std::cout << "[PID=" << (int)getpid() << " PPID=" << (int)getppid()
-              << "] Results written to POSIX shared memory. Posting named semaphore..."
-              << std::endl;
-
-    sem_post(ready_sem);
-    sem_close(ready_sem);
-    munmap(shm, sizeof(SharedData));
-    close(shm_fd);
 
     pthread_mutex_destroy(&g_agg_mutex);
     pthread_mutex_destroy(&g_queue.mutex);
     sem_destroy(&g_queue.sem_empty);
     sem_destroy(&g_queue.sem_full);
-
     delete[] g_queue.items;
     delete[] workers;
 
-    std::cout << "[PID=" << (int)getpid() << " PPID=" << (int)getppid()
-              << "] Processor exiting cleanly." << std::endl;
-    return EXIT_SUCCESS_CODE;
+    log_line("Processor exiting with status " + std::to_string(exit_code));
+    pthread_mutex_destroy(&g_log_mutex);
+    return exit_code;
 }
