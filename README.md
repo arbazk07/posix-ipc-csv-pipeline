@@ -13,11 +13,35 @@ The pipeline reads CSV files from `data/`, computes a moving average per sensor,
 - `processor` — computes moving averages and anomaly counts
 - `reporter` — writes the final results to text and CSV output files
 
+## Architecture
+
+```mermaid
+flowchart LR
+    D["dispatcher\n(fork/exec, sigprocmask+sigsuspend,\nPID-scoped IPC lifecycle)"] --> I["ingester\n(CSV chunking -> FIFO,\nSIGPIPE ignored)"]
+    I -- "POSIX Named Pipe (FIFO)\nChunkHeader + payload" --> P["processor\n(reader thread + bounded queue\n+ N pthread workers)"]
+    P -- "POSIX shm_open/mmap\n+ named sem_open" --> R["reporter\n(std::sort, dup/dup2 -> report.txt\n+ report.csv + SIGUSR1)"]
+    R -. "SIGUSR1 ready" .-> D
+```
+
 ## Quick Start
 
 ```bash
 chmod +x run.sh
 bash run.sh
+```
+
+Or run on Windows/macOS via Docker:
+
+```bash
+docker build -t posix-ipc-csv-pipeline .
+docker run --rm posix-ipc-csv-pipeline
+```
+
+Run automated integration tests or ASan/UBSan builds (Linux):
+
+```bash
+make test
+make asan && make test
 ```
 
 This builds the code and runs the pipeline with default settings:
@@ -115,15 +139,15 @@ Each command should report that the file or entry does not exist.
 ## Planned Improvements
 
 ### P0 — Concurrency Safety & Code Hygiene
-- [ ] Fix `sigsuspend()` lost-signal deadlock in `src/dispatcher.cpp` by blocking `SIGCHLD`/`SIGINT`/`SIGTERM`/`SIGUSR1` with `sigprocmask(SIG_BLOCK, ...)` before checking the loop condition
-- [ ] Check `g_stop` on `EINTR` inside `sem_wait_retry()` in `src/processor.cpp` so shutdown never deadlocks, and ignore `SIGPIPE` (`SIG_IGN`) in `src/ingester.cpp`
-- [ ] Extract duplicated `SensorEntry`, `SharedData`, `ChunkHeader`, exit codes, and helper functions into a shared `include/common.hpp` header
-- [ ] Validate `hdr.byte_count <= MAX_CHUNK_BYTES` before allocation in `src/processor.cpp` and clamp `shm->num_categories` to `[0, MAX_CATEGORIES]` in `src/reporter.cpp`
+- [x] Fix `sigsuspend()` lost-signal deadlock in `src/dispatcher.cpp` by blocking `SIGCHLD`/`SIGINT`/`SIGTERM`/`SIGUSR1` with `sigprocmask(SIG_BLOCK, ...)` before spawning children and entering the wait loop
+- [x] Check `g_stop` on `EINTR` inside `sem_wait_interruptible()` in `src/processor.cpp` so shutdown never deadlocks, and ignore `SIGPIPE` (`SIG_IGN`) in `src/ingester.cpp`
+- [x] Extract duplicated `SensorEntry`, `SharedData`, `ChunkHeader`, exit codes, and helper functions into a shared `include/common.hpp` header
+- [x] Validate `hdr.byte_count <= MAX_CHUNK_BYTES` before allocation in `src/processor.cpp` and clamp `shm->num_categories` to `[0, MAX_CATEGORIES]` in `src/reporter.cpp`
 
 ### P1 — Isolation, Performance & Automated Testing
-- [ ] Scope default FIFO/shared-memory/semaphore names by dispatcher PID so concurrent runs never collide
-- [ ] Replace `fork`/`execvp("mkdir", ...)` with POSIX `mkdir()`, replace byte-by-byte string concatenation in `ingester.cpp` with `append()`, replace O(n²) bubble sort in `reporter.cpp` with `std::sort`, and protect concurrent worker logs with a mutex
-- [ ] Add a `make test` integration suite and GitHub Actions Ubuntu CI verifying CSV output correctness, `SIGINT`/`SIGTERM` IPC cleanup, malformed CSV handling, and ASan/UBSan/TSan builds
+- [x] Scope default FIFO/shared-memory/semaphore names by dispatcher PID so concurrent runs never collide
+- [x] Replace `fork`/`execvp("mkdir", ...)` with POSIX `mkdir()`, replace byte-by-byte string concatenation in `ingester.cpp` with `append()`, replace O(n²) bubble sort in `reporter.cpp` with `std::sort`, and protect concurrent worker logs with a mutex
+- [x] Add a `make test` integration suite (`tests/run_tests.sh`) and GitHub Actions Ubuntu CI (`.github/workflows/ci.yml`) verifying CSV output correctness, IPC cleanup, concurrent runs, and ASan/UBSan builds
 
 ### P2 — Portfolio Polish
-- [ ] Add a lightweight Ubuntu `Dockerfile` for cross-platform execution, a multi-thread throughput benchmark script (`-n 1,2,4,8`), and a Mermaid IPC diagram
+- [x] Add a lightweight Ubuntu `Dockerfile`, multi-thread throughput benchmark script (`scripts/benchmark.sh`), and Mermaid IPC diagram

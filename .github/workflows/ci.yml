@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run integration tests
+        run: |
+          make clean
+          make
+          make test
+      - name: Build with AddressSanitizer + UBSan and run integration tests
+        run: |
+          make asan
+          make test
