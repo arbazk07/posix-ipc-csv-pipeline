@@ -1,0 +1,17 @@
+# Compiled binaries & objects
+dispatcher
+ingester
+processor
+reporter
+*.o
+*.out
+
+# Runtime output & logs
+output/
+logs/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
