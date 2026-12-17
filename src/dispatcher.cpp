@@ -1,46 +1,16 @@
-#include <cstring>
-#include <unistd.h>
+#include "common.hpp"
+
+#include <csignal>
+#include <fcntl.h>
+#include <iostream>
+#include <semaphore.h>
+#include <string>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <sys/stat.h>
-#include <sys/mman.h>
-#include <fcntl.h>
-#include <csignal>
-#include <semaphore.h>
-#include <cerrno>
-#include <sys/time.h>
-#include <string>
-#include <iostream>
-
-const int EXIT_SUCCESS_CODE = 0;
-const int EXIT_BAD_ARGS    = 10;
-const int EXIT_IPC_FAIL    = 20;
-const int EXIT_CHILD_DIED  = 30;
-const int EXIT_IO_ERROR    = 40;
-const int EXIT_SIGINT      = 130;
-const int EXIT_SIGTERM     = 143;
-
-const char *FIFO_PATH_DEFAULT = "/tmp/os_proj_fifo";
-const char *SHM_NAME_DEFAULT  = "/os_proj_shm";
-const char *SEM_NAME_DEFAULT  = "/os_proj_ready_sem";
-
-const int MAX_CATEGORIES = 256;
-const int CATEGORY_LEN   = 64;
-
-class SensorEntry {
-public:
-    char   sensor_id[CATEGORY_LEN];
-    double total_reading;
-    long   record_count;
-    long   anomaly_count;
-};
-
-class SharedData {
-public:
-    int    num_categories;
-    long   total_records;
-    SensorEntry categories[MAX_CATEGORIES];
-};
+#include <unistd.h>
 
 static pid_t g_children[3] = {-1, -1, -1};
 static const char *g_child_name[3] = {"ingester", "processor", "reporter"};
@@ -58,30 +28,10 @@ static int g_child_failed = 0;
 static char g_fifo_path[256];
 static char g_shm_name[128];
 static char g_sem_name[128];
-static char g_logs_dir[700];
 
 static int g_shm_fd = -1;
 static SharedData *g_shm = NULL;
 static sem_t *g_ready_sem = SEM_FAILED;
-
-static int my_atoi(const char *s) {
-    int res = 0;
-    while (*s >= '0' && *s <= '9') {
-        res = res * 10 + (*s - '0');
-        s++;
-    }
-    return res;
-}
-
-static void copy_arg(char *dst, size_t dst_size, const char *src) {
-    if (dst_size == 0) return;
-    strncpy(dst, src, dst_size - 1);
-    dst[dst_size - 1] = '\0';
-}
-
-static void my_perror(const char *msg) {
-    std::cerr << msg << ": " << strerror(errno) << std::endl;
-}
 
 static void usage(const char *prog) {
     std::cerr << "Usage: " << prog
@@ -194,13 +144,17 @@ static void sig_handler(int signo) {
     }
 }
 
-static pid_t spawn_child(const char *exe, char *const argv[], const char *log_path) {
+static pid_t spawn_child(const char *exe, char *const argv[], const char *log_path,
+                         const sigset_t *child_mask) {
     pid_t pid = fork();
     if (pid < 0) {
         my_perror("fork");
         return -1;
     }
     if (pid == 0) {
+        // Restore unblocked signal mask for child process before execvp
+        sigprocmask(SIG_SETMASK, child_mask, NULL);
+
         int log_fd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (log_fd < 0) {
             my_perror("open log");
@@ -227,22 +181,24 @@ static pid_t spawn_child(const char *exe, char *const argv[], const char *log_pa
 }
 
 int main(int argc, char *argv[]) {
-    char input_dir[512]  = "";
+    char input_dir[512] = "";
     char output_dir[512] = "";
-    int  num_threads     = 4;
-    int  queue_size      = 16;
+    int num_threads = 4;
+    int queue_size = 16;
 
-    copy_arg(g_fifo_path, sizeof(g_fifo_path), FIFO_PATH_DEFAULT);
-    copy_arg(g_shm_name, sizeof(g_shm_name), SHM_NAME_DEFAULT);
-    copy_arg(g_sem_name, sizeof(g_sem_name), SEM_NAME_DEFAULT);
+    // Default to PID-scoped IPC resource names so concurrent runs never collide
+    std::string pid_suffix = "_" + std::to_string(static_cast<long>(getpid()));
+    copy_arg(g_fifo_path, sizeof(g_fifo_path), (std::string(FIFO_PATH_PREFIX) + pid_suffix).c_str());
+    copy_arg(g_shm_name, sizeof(g_shm_name), (std::string(SHM_NAME_PREFIX) + pid_suffix).c_str());
+    copy_arg(g_sem_name, sizeof(g_sem_name), (std::string(SEM_NAME_PREFIX) + pid_suffix).c_str());
 
     int opt;
     while ((opt = getopt(argc, argv, "i:o:n:q:f:m:S:")) != -1) {
         switch (opt) {
             case 'i': copy_arg(input_dir, sizeof(input_dir), optarg); break;
             case 'o': copy_arg(output_dir, sizeof(output_dir), optarg); break;
-            case 'n': num_threads = my_atoi(optarg); break;
-            case 'q': queue_size  = my_atoi(optarg); break;
+            case 'n': num_threads = parse_positive_int(optarg); break;
+            case 'q': queue_size  = parse_positive_int(optarg); break;
             case 'f': copy_arg(g_fifo_path, sizeof(g_fifo_path), optarg); break;
             case 'm': copy_arg(g_shm_name, sizeof(g_shm_name), optarg); break;
             case 'S': copy_arg(g_sem_name, sizeof(g_sem_name), optarg); break;
@@ -259,7 +215,7 @@ int main(int argc, char *argv[]) {
         _exit(EXIT_BAD_ARGS);
     }
 
-    std::cout << "[PID=" << (int)getpid() << " PPID=" << (int)getppid()
+    std::cout << "[PID=" << static_cast<int>(getpid()) << " PPID=" << static_cast<int>(getppid())
               << "] Dispatcher started. input=" << input_dir
               << " output=" << output_dir
               << " threads=" << num_threads
@@ -268,19 +224,10 @@ int main(int argc, char *argv[]) {
               << " shm=" << g_shm_name
               << " sem=" << g_sem_name << std::endl;
 
-    copy_arg(g_logs_dir, sizeof(g_logs_dir), output_dir);
-    strncat(g_logs_dir, "/logs", sizeof(g_logs_dir) - strlen(g_logs_dir) - 1);
-
-    pid_t mk_pid = fork();
-    if (mk_pid == 0) {
-        char *mk_args[] = {const_cast<char*>("mkdir"), const_cast<char*>("-p"), g_logs_dir, NULL};
-        execvp("mkdir", mk_args);
+    std::string logs_dir = std::string(output_dir) + "/logs";
+    if (!ensure_dir_recursive(logs_dir)) {
+        my_perror("mkdir logs");
         _exit(EXIT_IO_ERROR);
-    } else if (mk_pid > 0) {
-        waitpid(mk_pid, NULL, 0);
-    } else {
-        my_perror("fork mkdir");
-        _exit(EXIT_IPC_FAIL);
     }
 
     unlink(g_fifo_path);
@@ -289,7 +236,7 @@ int main(int argc, char *argv[]) {
         cleanup_ipc();
         _exit(EXIT_IPC_FAIL);
     }
-    std::cout << "[PID=" << (int)getpid() << " PPID=" << (int)getppid()
+    std::cout << "[PID=" << static_cast<int>(getpid()) << " PPID=" << static_cast<int>(getppid())
               << "] FIFO created: " << g_fifo_path << std::endl;
 
     shm_unlink(g_shm_name);
@@ -312,7 +259,7 @@ int main(int argc, char *argv[]) {
         cleanup_ipc();
         _exit(EXIT_IPC_FAIL);
     }
-    memset(g_shm, 0, sizeof(SharedData));
+    std::memset(g_shm, 0, sizeof(SharedData));
 
     sem_unlink(g_sem_name);
     g_ready_sem = sem_open(g_sem_name, O_CREAT | O_EXCL, 0666, 0);
@@ -321,11 +268,11 @@ int main(int argc, char *argv[]) {
         cleanup_ipc();
         _exit(EXIT_IPC_FAIL);
     }
-    std::cout << "[PID=" << (int)getpid() << " PPID=" << (int)getppid()
+    std::cout << "[PID=" << static_cast<int>(getpid()) << " PPID=" << static_cast<int>(getppid())
               << "] POSIX shared memory and named semaphore created." << std::endl;
 
     struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
+    std::memset(&sa, 0, sizeof(sa));
     sa.sa_handler = sig_handler;
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = 0;
@@ -334,35 +281,50 @@ int main(int argc, char *argv[]) {
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGUSR1, &sa, NULL);
 
+    // Block handled signals BEFORE spawning children so sigsuspend() atomically
+    // unblocks them without losing wakeups between the condition check and sleep.
+    sigset_t block_mask;
+    sigset_t orig_mask;
+    sigemptyset(&block_mask);
+    sigaddset(&block_mask, SIGCHLD);
+    sigaddset(&block_mask, SIGINT);
+    sigaddset(&block_mask, SIGTERM);
+    sigaddset(&block_mask, SIGUSR1);
+    if (sigprocmask(SIG_BLOCK, &block_mask, &orig_mask) < 0) {
+        my_perror("sigprocmask");
+        cleanup_ipc();
+        _exit(EXIT_IPC_FAIL);
+    }
+
     std::string threads_str = std::to_string(num_threads);
     std::string queue_str = std::to_string(queue_size);
 
     char *ingester_args[] = {
-        const_cast<char*>("./ingester"),
-        const_cast<char*>("-i"), input_dir,
-        const_cast<char*>("-f"), g_fifo_path,
+        const_cast<char *>("./ingester"),
+        const_cast<char *>("-i"), input_dir,
+        const_cast<char *>("-f"), g_fifo_path,
         NULL
     };
     char *processor_args[] = {
-        const_cast<char*>("./processor"),
-        const_cast<char*>("-f"), g_fifo_path,
-        const_cast<char*>("-m"), g_shm_name,
-        const_cast<char*>("-S"), g_sem_name,
-        const_cast<char*>("-n"), const_cast<char*>(threads_str.c_str()),
-        const_cast<char*>("-q"), const_cast<char*>(queue_str.c_str()),
+        const_cast<char *>("./processor"),
+        const_cast<char *>("-f"), g_fifo_path,
+        const_cast<char *>("-m"), g_shm_name,
+        const_cast<char *>("-S"), g_sem_name,
+        const_cast<char *>("-n"), const_cast<char *>(threads_str.c_str()),
+        const_cast<char *>("-q"), const_cast<char *>(queue_str.c_str()),
         NULL
     };
     char *reporter_args[] = {
-        const_cast<char*>("./reporter"),
-        const_cast<char*>("-m"), g_shm_name,
-        const_cast<char*>("-S"), g_sem_name,
-        const_cast<char*>("-o"), output_dir,
+        const_cast<char *>("./reporter"),
+        const_cast<char *>("-m"), g_shm_name,
+        const_cast<char *>("-S"), g_sem_name,
+        const_cast<char *>("-o"), output_dir,
         NULL
     };
 
-    std::string ingester_log = std::string(g_logs_dir) + "/ingester.log";
-    std::string processor_log = std::string(g_logs_dir) + "/processor.log";
-    std::string reporter_log = std::string(g_logs_dir) + "/reporter.log";
+    std::string ingester_log = logs_dir + "/ingester.log";
+    std::string processor_log = logs_dir + "/processor.log";
+    std::string reporter_log = logs_dir + "/reporter.log";
 
     char *const *child_args[3] = {ingester_args, processor_args, reporter_args};
     const char *child_exe[3] = {"./ingester", "./processor", "./reporter"};
@@ -373,22 +335,22 @@ int main(int argc, char *argv[]) {
 
     for (int i = 0; i < 3; i++) {
         gettimeofday(&g_child_start[i], NULL);
-        g_children[i] = spawn_child(child_exe[i], child_args[i], child_logs[i]);
+        g_children[i] = spawn_child(child_exe[i], child_args[i], child_logs[i], &orig_mask);
         if (g_children[i] < 0) {
             std::cerr << "Failed to spawn " << g_child_name[i] << std::endl;
             stop_live_children();
             reap_remaining_children();
+            sigprocmask(SIG_SETMASK, &orig_mask, NULL);
             cleanup_ipc();
             _exit(EXIT_IPC_FAIL);
         }
-        std::cout << "[PID=" << (int)getpid() << " PPID=" << (int)getppid()
+        std::cout << "[PID=" << static_cast<int>(getpid()) << " PPID=" << static_cast<int>(getppid())
                   << "] Spawned " << g_child_name[i]
-                  << " with PID=" << (int)g_children[i] << std::endl;
+                  << " with PID=" << static_cast<int>(g_children[i]) << std::endl;
     }
 
-    sigset_t empty_mask;
-    sigemptyset(&empty_mask);
     while (!all_children_done() && !g_shutdown_requested && !g_child_failed) {
+        reap_children_nonblocking();
         if (g_sigchld_seen) {
             g_sigchld_seen = 0;
             reap_children_nonblocking();
@@ -398,9 +360,10 @@ int main(int argc, char *argv[]) {
             std::cerr << "[DISPATCHER] SIGUSR1: report-ready/status signal received" << std::endl;
         }
         if (!all_children_done() && !g_shutdown_requested && !g_child_failed) {
-            sigsuspend(&empty_mask);
+            sigsuspend(&orig_mask);
         }
     }
+    sigprocmask(SIG_SETMASK, &orig_mask, NULL);
     reap_children_nonblocking();
 
     if ((g_shutdown_requested || g_child_failed) && !all_children_done()) {
@@ -413,9 +376,9 @@ int main(int argc, char *argv[]) {
     double total_runtime = elapsed_seconds(pipeline_start, pipeline_end);
 
     for (int i = 0; i < 3; i++) {
-        std::cout << "[PID=" << (int)getpid() << " PPID=" << (int)getppid()
+        std::cout << "[PID=" << static_cast<int>(getpid()) << " PPID=" << static_cast<int>(getppid())
                   << "] [SUMMARY] " << g_child_name[i]
-                  << " PID=" << (int)g_children[i] << " ";
+                  << " PID=" << static_cast<int>(g_children[i]) << " ";
         if (g_child_done[i]) {
             if (WIFEXITED(g_child_status[i])) {
                 std::cout << "exited with status " << WEXITSTATUS(g_child_status[i]);
@@ -433,10 +396,10 @@ int main(int argc, char *argv[]) {
 
     cleanup_ipc();
 
-    std::cout << "[PID=" << (int)getpid() << " PPID=" << (int)getppid()
+    std::cout << "[PID=" << static_cast<int>(getpid()) << " PPID=" << static_cast<int>(getppid())
               << "] [SUMMARY] Total pipeline runtime: " << total_runtime
               << " seconds" << std::endl;
-    std::cout << "[PID=" << (int)getpid() << " PPID=" << (int)getppid()
+    std::cout << "[PID=" << static_cast<int>(getpid()) << " PPID=" << static_cast<int>(getppid())
               << "] Dispatcher exiting cleanly." << std::endl;
 
     if (g_shutdown_requested) {
